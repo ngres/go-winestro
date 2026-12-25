@@ -1,9 +1,10 @@
 package winestro
 
 import (
+	"context"
 	"encoding/xml"
-	"errors"
 	"fmt"
+	"strconv"
 )
 
 // Shipping cost modes (Settings.ShippingCostMode).
@@ -17,7 +18,7 @@ const (
 const (
 	StockCheckNone           = 0 // stock is not relevant
 	StockCheckOnPurchase     = 1 // check stock on purchase
-	StockCheckOnPurchaseWarn = 2 // check stock on purchase and warn below Product.StockWarningLevel
+	StockCheckOnPurchaseWarn = 2 // check stock on purchase and warn below Product.LowStockThreshold
 )
 
 type ShippingMethod struct {
@@ -27,14 +28,14 @@ type ShippingMethod struct {
 
 // PackageRate is the shipping cost of a package size.
 type PackageRate struct {
-	Cost   float64 `json:"cost"`
-	Active bool    `json:"active"`
+	Cost   *Decimal `json:"cost"`
+	Active bool     `json:"active"`
 }
 
 // ShippingRates are the shipping costs to a region, by package size (6, 12, 15, 16, 18, 21 bottles).
 type ShippingRates struct {
 	Enabled  bool                `json:"enabled"` // always true for domestic
-	FlatRate float64             `json:"flat_rate,omitempty"`
+	FlatRate *Decimal            `json:"flat_rate"`
 	Packages map[int]PackageRate `json:"packages"`
 }
 
@@ -43,16 +44,16 @@ type ShippingRates struct {
 type Settings struct {
 	Name     string `json:"name"`
 	Password string `json:"-"` // access protection of the shop
-	Company  string `json:"company,omitempty"`
-	Country  string `json:"country,omitempty"` // of the sender, ISO 3166-1 alpha-2
+	Company  string `json:"company"`
+	Country  string `json:"country"` // of the sender, ISO 3166-1 alpha-2
 
-	Cash                    bool    `json:"cash"`
-	Prepayment              bool    `json:"prepayment"`
-	DirectDebit             bool    `json:"direct_debit"`
-	CashOnDelivery          bool    `json:"cash_on_delivery"`
-	CashOnDeliveryFee       float64 `json:"cash_on_delivery_fee,omitempty"`
-	Invoice                 bool    `json:"invoice"`
-	InvoiceRegularCustomers bool    `json:"invoice_regular_customers"`
+	Cash                    bool     `json:"cash"`
+	Prepayment              bool     `json:"prepayment"`
+	DirectDebit             bool     `json:"direct_debit"`
+	CashOnDelivery          bool     `json:"cash_on_delivery"`
+	CashOnDeliveryFee       *Decimal `json:"cash_on_delivery_fee"`
+	Invoice                 bool     `json:"invoice"`
+	InvoiceRegularCustomers bool     `json:"invoice_regular_customers"`
 
 	PayPalActive    bool   `json:"paypal_active"`
 	PayPalInvoice   bool   `json:"paypal_invoice"`
@@ -71,21 +72,24 @@ type Settings struct {
 	StripeKey       string `json:"-"`
 
 	ShippingCostMode       int              `json:"shipping_cost_mode"` // see Shipping* constants
-	FreeShippingFrom       float64          `json:"free_shipping_from,omitempty"`
-	FreeShippingAbroad     float64          `json:"free_shipping_abroad,omitempty"`
-	FreeShippingFromAbroad float64          `json:"free_shipping_from_abroad,omitempty"`
-	MinQuantityDomestic    int              `json:"min_quantity_domestic,omitempty"`
-	MinQuantityAbroad      int              `json:"min_quantity_abroad,omitempty"`
+	FreeShippingFrom       *Decimal         `json:"free_shipping_from"`
+	FreeShippingAbroad     *Decimal         `json:"free_shipping_abroad"`
+	FreeShippingFromAbroad *Decimal         `json:"free_shipping_from_abroad"`
+	MinQuantityDomestic    int              `json:"min_quantity_domestic"`
+	MinQuantityAbroad      int              `json:"min_quantity_abroad"`
 	Domestic               ShippingRates    `json:"domestic"`
 	EU                     ShippingRates    `json:"eu"`
 	Worldwide              ShippingRates    `json:"worldwide"`
-	AllowedShippingMethods []int            `json:"allowed_shipping_methods,omitempty"` // IDs from ShippingMethods
-	ShippingMethods        []ShippingMethod `json:"shipping_methods,omitempty"`
+	AllowedShippingMethods []int            `json:"allowed_shipping_methods"` // IDs from ShippingMethods
+	ShippingMethods        []ShippingMethod `json:"shipping_methods"`
 	DoubleOptInActive      bool             `json:"double_opt_in_active"`
 	StockCheckMode         int              `json:"stock_check_mode"` // see StockCheck* constants
 	StockAllTenants        bool             `json:"stock_all_tenants"`
-	ProductTypeIDs         []int            `json:"product_type_ids,omitempty"`    // see ListProductTypes
-	ProductGroupNames      []string         `json:"product_group_names,omitempty"` // see ListProductGroups
+	ProductCategoryIDs     []int            `json:"product_category_ids"` // see ListProductCategories
+	ProductGroupNames      []string         `json:"product_group_names"`  // see ListProductGroups
+
+	// Warnings are the XML tags whose content could not be read.
+	Warnings []string `json:"-"`
 }
 
 var packageSizes = []struct {
@@ -98,45 +102,28 @@ func (s *Settings) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	var allowedIDs list[struct {
 		ID string `xml:"lieferarten_item_id"`
 	}]
-	m, err := fields(d, func(d *xml.Decoder, se xml.StartElement) (bool, error) {
-		switch se.Name.Local {
-		case "lieferarten_items":
-			return true, d.DecodeElement(&allowedIDs, &se)
-		case "alle_lieferarten_items":
-			return true, d.DecodeElement(&all, &se)
-		}
-		return false, nil
-	})
+	r, err := readRecord(d, map[string]any{"lieferarten_items": &allowedIDs, "alle_lieferarten_items": &all})
 	if err != nil {
 		return err
 	}
-
-	var errs []error
-	num := func(key string) float64 {
-		f, err := parseNumber(m[key])
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", key, err))
-		}
-		return f
-	}
-	integer := func(key string) int { return int(num(key)) }
-	flag := func(key string) bool { return parseFlag(m[key]) }
+	num, integer := r.decimal, r.number
+	flag := func(key string) bool { v := r.flag(key); return v != nil && *v }
 	rates := func(suffix string, enabled bool) ShippingRates {
-		r := ShippingRates{Enabled: enabled, FlatRate: num("pauschal_vk" + suffix), Packages: map[int]PackageRate{}}
+		rates := ShippingRates{Enabled: enabled, FlatRate: num("pauschal_vk" + suffix), Packages: map[int]PackageRate{}}
 		for _, p := range packageSizes {
-			r.Packages[p.size] = PackageRate{
+			rates.Packages[p.size] = PackageRate{
 				Cost:   num(p.cost + suffix),
 				Active: flag(fmt.Sprintf("aktiv%d%s", p.size, suffix)),
 			}
 		}
-		return r
+		return rates
 	}
 
 	*s = Settings{
-		Name:     m["name"],
-		Password: m["passwort"],
-		Company:  m["firma"],
-		Country:  m["land"],
+		Name:     r.text("name"),
+		Password: r.m["passwort"],
+		Company:  r.text("firma"),
+		Country:  r.text("land"),
 
 		Cash:                    flag("bar"),
 		Prepayment:              flag("vorkasse"),
@@ -148,19 +135,19 @@ func (s *Settings) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 
 		PayPalActive:    flag("paypal_aktiv"),
 		PayPalInvoice:   flag("paypal_re"),
-		PayPalUser:      m["paypal_user"],
-		PayPalPassword:  m["paypal_pass"],
-		PayPalSignature: m["paypal_sig"],
+		PayPalUser:      r.m["paypal_user"],
+		PayPalPassword:  r.m["paypal_pass"],
+		PayPalSignature: r.m["paypal_sig"],
 		SofortActive:    flag("sofort_aktiv"),
-		SofortSignature: m["sofort_signatur"],
+		SofortSignature: r.m["sofort_signatur"],
 		SumUpActive:     flag("sumup_aktiv"),
-		SumUpID:         m["sumup_id"],
-		SumUpSecret:     m["sumup_secret"],
-		SumUpUser:       m["sumup_user"],
-		SumUpPassword:   m["sumup_pass"],
+		SumUpID:         r.m["sumup_id"],
+		SumUpSecret:     r.m["sumup_secret"],
+		SumUpUser:       r.m["sumup_user"],
+		SumUpPassword:   r.m["sumup_pass"],
 		StripeActive:    flag("stripe_aktiv"),
 		StripePayPal:    flag("stripe_paypal"),
-		StripeKey:       m["stripe_key"],
+		StripeKey:       r.m["stripe_key"],
 
 		ShippingCostMode:       integer("versandkosten"),
 		FreeShippingFrom:       num("freiab"),
@@ -175,32 +162,31 @@ func (s *Settings) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 		DoubleOptInActive:      flag("doi_aktiv"),
 		StockCheckMode:         integer("bestandsgenau"),
 		StockAllTenants:        flag("bestand_alle_mandanten"),
-		ProductGroupNames:      splitCSV(m["unique_warengruppen"]),
+		ProductGroupNames:      splitCSV(r.text("unique_warengruppen")),
 	}
 	for _, a := range allowedIDs {
 		// The API sends an empty item when no shipping method is restricted.
 		if a.ID == "" {
 			continue
 		}
-		id, err := parseInt(a.ID)
+		id, err := strconv.Atoi(a.ID)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("lieferarten_item_id: %w", err))
+			r.warn("lieferarten_item_id")
+			continue
 		}
 		s.AllowedShippingMethods = append(s.AllowedShippingMethods, id)
 	}
-	if s.ProductTypeIDs, err = splitIntCSV(m["allegruppen"]); err != nil {
-		errs = append(errs, fmt.Errorf("allegruppen: %w", err))
+	if s.ProductCategoryIDs, err = splitIntCSV(r.text("allegruppen")); err != nil {
+		r.warn("allegruppen")
 	}
-	if len(errs) > 0 {
-		return fmt.Errorf("winestro: decoding settings: %w", errors.Join(errs...))
-	}
+	s.Warnings = r.warnings
 	return nil
 }
 
 // GetSettings returns the shop settings, e.g. payment types and shipping costs (getEinstellungen).
-func (c *Client) GetSettings() (*Settings, error) {
+func (c *Client) GetSettings(ctx context.Context) (*Settings, error) {
 	var s Settings
-	if err := c.do("getEinstellungen", nil, &s); err != nil {
+	if err := c.do(ctx, "getEinstellungen", nil, &s); err != nil {
 		return nil, err
 	}
 	return &s, nil

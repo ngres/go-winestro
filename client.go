@@ -2,6 +2,7 @@ package winestro
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -42,20 +44,29 @@ type Config struct {
 	ShopID int    `mapstructure:"shop_id" structs:"shop_id" json:"shop_id" jsonschema:"title=Shop ID,description=Identifies the shop.,example=1" env:"WBO_SHOP_ID"`
 	// Endpoint overrides DefaultEndpoint when set.
 	Endpoint string `mapstructure:"endpoint" structs:"endpoint" json:"endpoint,omitempty" jsonschema:"title=Endpoint,description=Overrides the API endpoint URL." env:"WBO_ENDPOINT"`
+	// MinInterval is the least time between the starts of two requests. All
+	// calls of one client share it. 0 means no limit.
+	MinInterval time.Duration `mapstructure:"min_interval" structs:"min_interval" json:"-"`
+	// HTTPClient replaces the default client with its timeout of 10 seconds.
+	// AllowActions returns a transport for it that blocks all other actions.
+	HTTPClient *http.Client `mapstructure:"-" structs:"-" json:"-"`
 }
 
+// Client is safe for concurrent use.
 type Client struct {
 	httpClient *http.Client
-	config     *Config
+	config     Config
+
+	mu   sync.Mutex
+	next time.Time // earliest start of the next request
 }
 
 func NewClientFromConfig(config *Config) *Client {
-	return &Client{
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-		},
-		config: config,
+	c := &Client{httpClient: config.HTTPClient, config: *config}
+	if c.httpClient == nil {
+		c.httpClient = &http.Client{Timeout: 10 * time.Second}
 	}
+	return c
 }
 
 func NewClient(uid int, user string, code string, shopID int) *Client {
@@ -88,9 +99,39 @@ func (c *Client) endpoint() string {
 	return DefaultEndpoint
 }
 
+// wait keeps MinInterval between requests.
+func (c *Client) wait(ctx context.Context) error {
+	if c.config.MinInterval <= 0 {
+		return ctx.Err()
+	}
+	c.mu.Lock()
+	now := time.Now()
+	start := c.next
+	if start.Before(now) {
+		start = now
+	}
+	c.next = start.Add(c.config.MinInterval)
+	c.mu.Unlock()
+
+	t := time.NewTimer(start.Sub(now))
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return ctx.Err()
+	}
+}
+
 // call sends an action as a form-encoded POST request and returns the raw body.
 // It maps 204 to ErrNotFound and API error documents to *APIError.
-func (c *Client) call(action string, params map[string]string) ([]byte, error) {
+func (c *Client) call(ctx context.Context, action string, p *params) ([]byte, error) {
+	if p == nil {
+		p = newParams()
+	}
+	if p.err != nil {
+		return nil, p.err
+	}
 	form := url.Values{}
 	form.Set("UID", strconv.Itoa(c.config.UID))
 	form.Set("apiUSER", c.config.User)
@@ -101,11 +142,14 @@ func (c *Client) call(action string, params map[string]string) ([]byte, error) {
 	// Without this the API runs utf8_encode over already UTF-8 text,
 	// which garbles umlauts in error messages.
 	form.Set("encoding", "none")
-	for key, value := range params {
+	for key, value := range p.m {
 		form.Set(key, value)
 	}
 
-	req, err := http.NewRequest(http.MethodPost, c.endpoint(), strings.NewReader(form.Encode()))
+	if err := c.wait(ctx); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint(), strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
 	}
@@ -130,15 +174,15 @@ func (c *Client) call(action string, params map[string]string) ([]byte, error) {
 }
 
 // do calls an action and decodes the XML response into v.
-func (c *Client) do(action string, params map[string]string, v interface{}) error {
-	body, err := c.call(action, params)
+func (c *Client) do(ctx context.Context, action string, p *params, v any) error {
+	body, err := c.call(ctx, action, p)
 	if err != nil {
 		return err
 	}
 	return decode(bytes.NewReader(body), v)
 }
 
-func decode(r io.Reader, v interface{}) error {
+func decode(r io.Reader, v any) error {
 	return xml.NewDecoder(r).Decode(v)
 }
 
@@ -147,7 +191,8 @@ func decode(r io.Reader, v interface{}) error {
 func checkError(status int, body []byte) error {
 	trimmed := bytes.TrimSpace(body)
 	if bytes.Contains(trimmed[:min(len(trimmed), 64)], []byte("<b>Fatal error</b>")) {
-		return &APIError{StatusCode: status, Message: string(stripTags(trimmed))}
+		// Its text can contain the arguments of the call, so it is not passed on.
+		return &APIError{StatusCode: status, Message: "PHP error in the answer"}
 	}
 
 	if root, ok := rootElement(trimmed); ok {
@@ -171,11 +216,8 @@ func checkError(status int, body []byte) error {
 	}
 
 	if status >= http.StatusBadRequest {
-		msg := string(trimmed)
-		if len(msg) > 200 {
-			msg = msg[:200]
-		}
-		return &APIError{StatusCode: status, Message: msg}
+		// The body is not passed on: it could hold customer data.
+		return &APIError{StatusCode: status, Message: http.StatusText(status)}
 	}
 	return nil
 }
@@ -194,28 +236,12 @@ func rootElement(body []byte) (string, bool) {
 	}
 }
 
-func stripTags(b []byte) []byte {
-	var out []byte
-	in := false
-	for _, c := range b {
-		switch {
-		case c == '<':
-			in = true
-		case c == '>':
-			in = false
-		case !in:
-			out = append(out, c)
-		}
-	}
-	return bytes.Join(bytes.Fields(out), []byte(" "))
-}
-
 // doStatus calls an action that answers with a <status> element and checks its value.
-func (c *Client) doStatus(action string, params map[string]string, want string) error {
+func (c *Client) doStatus(ctx context.Context, action string, p *params, want string) error {
 	var resp struct {
 		Status string `xml:"status"`
 	}
-	if err := c.do(action, params, &resp); err != nil {
+	if err := c.do(ctx, action, p, &resp); err != nil {
 		return err
 	}
 	if resp.Status != want {

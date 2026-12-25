@@ -1,6 +1,8 @@
 package winestro
 
 import (
+	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"strconv"
@@ -21,26 +23,53 @@ const (
 )
 
 type Voucher struct {
-	ID            int         `xml:"id_shop_gutschein" json:"id"`
-	ShopID        int         `xml:"id_shop" json:"shop_id"` // AllShops or the shop's ID
-	Code          string      `xml:"code" json:"code"`
-	Name          string      `xml:"name" json:"name"`
-	Type          VoucherType `xml:"art" json:"type,omitempty"` // only returned by CreateVoucher
-	ValidUntil    Date        `xml:"gueltig_bis" json:"valid_until"`
-	Value         float64     `xml:"wert" json:"value"`              // discount in euro, or remaining value of a gift card
-	InitialValue  float64     `xml:"startwert" json:"initial_value"` // empty for older vouchers
-	Percent       float64     `xml:"prozent" json:"percent,omitempty"`
-	MinOrderValue float64     `xml:"ab_wert" json:"min_order_value,omitempty"`
-	RemainingUses int         `xml:"nutzbar" json:"remaining_uses"`
-	GiftCard      bool        `xml:"wertgutschein" json:"gift_card"`
-	FreeShipping  bool        `xml:"versandkosten" json:"free_shipping"`
-	ExpireOnUse   bool        `xml:"verfall" json:"expire_on_use"` // remaining value expires on redemption
+	ID            int         `json:"id"`              // id_shop_gutschein
+	ShopID        int         `json:"shop_id"`         // id_shop: AllShops or the shop's ID
+	Code          string      `json:"code"`            // code
+	Name          string      `json:"name"`            // name
+	Type          VoucherType `json:"type"`            // art, only returned by CreateVoucher
+	ValidUntil    *Date       `json:"valid_until"`     // gueltig_bis
+	Value         *Decimal    `json:"value"`           // wert: discount in euro, or remaining value of a gift card
+	InitialValue  *Decimal    `json:"initial_value"`   // startwert, empty for older vouchers
+	Percent       *Decimal    `json:"percent"`         // prozent
+	MinOrderValue *Decimal    `json:"min_order_value"` // ab_wert
+	RemainingUses *int        `json:"remaining_uses"`  // nutzbar
+	GiftCard      *bool       `json:"gift_card"`       // wertgutschein
+	FreeShipping  *bool       `json:"free_shipping"`   // versandkosten
+	ExpireOnUse   *bool       `json:"expire_on_use"`   // verfall: remaining value expires on redemption
+}
+
+func (v *Voucher) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	r, err := readRecord(d, nil)
+	if err == nil {
+		*v = voucher(r)
+	}
+	return err
+}
+
+func voucher(r *record) Voucher {
+	return Voucher{
+		ID:            r.number("id_shop_gutschein"),
+		ShopID:        r.number("id_shop"),
+		Code:          r.text("code"),
+		Name:          r.text("name"),
+		Type:          VoucherType(r.text("art")),
+		ValidUntil:    r.date("gueltig_bis"),
+		Value:         r.decimal("wert"),
+		InitialValue:  r.decimal("startwert"),
+		Percent:       r.decimal("prozent"),
+		MinOrderValue: r.decimal("ab_wert"),
+		RemainingUses: r.integer("nutzbar"),
+		GiftCard:      r.flag("wertgutschein"),
+		FreeShipping:  r.flag("versandkosten"),
+		ExpireOnUse:   r.flag("verfall"),
+	}
 }
 
 // ListVouchers returns the active vouchers with uses left that are valid
 // for the shop or all shops (getGutscheine).
-func (c *Client) ListVouchers() ([]Voucher, error) {
-	return fetchList[Voucher](c, "getGutscheine", nil)
+func (c *Client) ListVouchers(ctx context.Context) ([]Voucher, error) {
+	return fetchList[Voucher](ctx, c, "getGutscheine", nil)
 }
 
 // VoucherStatus is the result of ValidateVoucher.
@@ -58,67 +87,68 @@ const (
 type VoucherValidation struct {
 	Status VoucherStatus `json:"status"`
 	// MinOrderValue is set for VoucherValid and VoucherMinValueNotReached.
-	MinOrderValue float64 `json:"min_order_value,omitempty"`
+	MinOrderValue *Decimal `json:"min_order_value"`
 	// Voucher is only set for VoucherValid.
 	Voucher *Voucher `json:"voucher,omitempty"`
 }
 
 // ValidateVoucher checks a voucher code against an order value (validateGutschein).
 // It does not reserve or redeem the voucher.
-func (c *Client) ValidateVoucher(code string, orderValue float64) (*VoucherValidation, error) {
+func (c *Client) ValidateVoucher(ctx context.Context, code string, orderValue Decimal) (*VoucherValidation, error) {
 	if code == "" {
 		return nil, errors.New("winestro: ValidateVoucher: code is required")
 	}
-	p := params{
-		"gutscheincode": code,
-		"warenwert":     strconv.FormatFloat(orderValue, 'f', 2, 64),
+	if orderValue == "" {
+		return nil, errors.New("winestro: ValidateVoucher: order value is required")
 	}
-	var resp struct {
-		Status VoucherStatus `xml:"status"`
-		Voucher
-	}
-	if err := c.do("validateGutschein", p, &resp); err != nil {
+	var r record
+	if err := c.do(ctx, "validateGutschein", newParams().set("gutscheincode", code).money("warenwert", orderValue), &r); err != nil {
 		return nil, err
 	}
-	v := &VoucherValidation{Status: resp.Status, MinOrderValue: resp.Voucher.MinOrderValue}
-	if resp.Status == VoucherValid {
-		v.Voucher = &resp.Voucher
+	parsed := voucher(&r)
+	v := &VoucherValidation{Status: VoucherStatus(r.text("status")), MinOrderValue: parsed.MinOrderValue}
+	if v.Status == VoucherValid {
+		v.Voucher = &parsed
 	}
 	return v, nil
 }
 
 type VoucherRedemption struct {
-	VoucherID      int     `xml:"id_shop_gutschein" json:"voucher_id"`
-	ShopID         int     `xml:"id_shop" json:"shop_id"`
-	Code           string  `xml:"code" json:"code"`
-	RedeemedValue  float64 `xml:"eingeloester_wert" json:"redeemed_value"`
-	RemainingValue float64 `xml:"wert" json:"remaining_value"`
-	RemainingUses  int     `xml:"nutzbar" json:"remaining_uses"`
-	Active         bool    `xml:"gutschein_status" json:"active"`
+	VoucherID      int      `json:"voucher_id"`      // id_shop_gutschein
+	ShopID         int      `json:"shop_id"`         // id_shop
+	Code           string   `json:"code"`            // code
+	RedeemedValue  *Decimal `json:"redeemed_value"`  // eingeloester_wert
+	RemainingValue *Decimal `json:"remaining_value"` // wert
+	RemainingUses  *int     `json:"remaining_uses"`  // nutzbar
+	Active         *bool    `json:"active"`          // gutschein_status
 }
 
 // RedeemVoucher redeems a voucher (gutscheinEinloesen). value is the granted
-// discount in euro: required for gift cards, optional (0) for other types.
+// discount in euro: required for gift cards, optional ("") for other types.
 //
 // The API does not check expiry or minimum order value; use ValidateVoucher first.
 // Every call redeems again, so do not retry blindly. Do not also pass the code
 // to CreateOrder; add the discount as a negative CustomItemSKU item instead.
-func (c *Client) RedeemVoucher(code string, value float64) (*VoucherRedemption, error) {
+func (c *Client) RedeemVoucher(ctx context.Context, code string, value Decimal) (*VoucherRedemption, error) {
 	if code == "" {
 		return nil, errors.New("winestro: RedeemVoucher: code is required")
 	}
-	p := params{"gutscheincode": code}.money("gutscheinwert", value)
-	var resp struct {
-		Status string `xml:"status"`
-		VoucherRedemption
-	}
-	if err := c.do("gutscheinEinloesen", p, &resp); err != nil {
+	var r record
+	if err := c.do(ctx, "gutscheinEinloesen", newParams().set("gutscheincode", code).money("gutscheinwert", value), &r); err != nil {
 		return nil, err
 	}
-	if resp.Status != "eingeloest" {
-		return nil, fmt.Errorf("winestro: gutscheinEinloesen returned status %q", resp.Status)
+	if status := r.text("status"); status != "eingeloest" {
+		return nil, fmt.Errorf("winestro: gutscheinEinloesen returned status %q", status)
 	}
-	return &resp.VoucherRedemption, nil
+	return &VoucherRedemption{
+		VoucherID:      r.number("id_shop_gutschein"),
+		ShopID:         r.number("id_shop"),
+		Code:           r.text("code"),
+		RedeemedValue:  r.decimal("eingeloester_wert"),
+		RemainingValue: r.decimal("wert"),
+		RemainingUses:  r.integer("nutzbar"),
+		Active:         r.flag("gutschein_status"),
+	}, nil
 }
 
 type NewVoucher struct {
@@ -127,10 +157,10 @@ type NewVoucher struct {
 	Code       string      // optional, 1–20 letters or digits; generated if empty
 	ValidUntil Date        // required, today or later
 	ShopID     int         // the API shop (default) or AllShops
-	Amount     float64     // euro, for VoucherFixedDiscount and VoucherGiftCard
-	Percent    float64     // 1–100, for VoucherPercentDiscount
-	// MinOrderValue must be 0 for gift cards.
-	MinOrderValue float64
+	Amount     Decimal     // euro, for VoucherFixedDiscount and VoucherGiftCard
+	Percent    Decimal     // 1–100, for VoucherPercentDiscount
+	// MinOrderValue must be empty for gift cards.
+	MinOrderValue Decimal
 	// Uses defaults to 1 and must be 1 for gift cards.
 	Uses int
 	// ExpireOnUse must be set when Uses > 1.
@@ -142,34 +172,31 @@ type NewVoucher struct {
 //
 // Every call creates a voucher. If Code is empty and the response is lost, a
 // retry creates a second one, so store the returned code and ID.
-func (c *Client) CreateVoucher(nv NewVoucher) (*Voucher, error) {
+func (c *Client) CreateVoucher(ctx context.Context, nv NewVoucher) (*Voucher, error) {
 	if nv.Uses == 0 {
 		nv.Uses = 1
 	}
-	p := params{
-		"gutschein_name":        nv.Name,
-		"gutschein_art":         string(nv.Type),
-		"gutschein_gueltig_bis": nv.ValidUntil.String(),
-		"gutschein_nutzbar":     strconv.Itoa(nv.Uses),
-		"gutschein_verfall":     "0",
-	}.
+	p := newParams().
+		set("gutschein_name", nv.Name).
+		set("gutschein_art", string(nv.Type)).
+		set("gutschein_gueltig_bis", nv.ValidUntil.String()).
+		set("gutschein_nutzbar", strconv.Itoa(nv.Uses)).
+		set("gutschein_verfall", "0").
 		str("gutscheincode", nv.Code).
 		int("gutschein_id_shop", nv.ShopID).
 		money("gutschein_betrag", nv.Amount).
-		float("gutschein_prozent", nv.Percent).
+		decimal("gutschein_prozent", nv.Percent).
 		money("gutschein_ab_wert", nv.MinOrderValue)
 	if nv.ExpireOnUse {
-		p["gutschein_verfall"] = "1"
+		p.set("gutschein_verfall", "1")
 	}
-	var resp struct {
-		Status string `xml:"status"`
-		Voucher
-	}
-	if err := c.do("setGutschein", p, &resp); err != nil {
+	var r record
+	if err := c.do(ctx, "setGutschein", p, &r); err != nil {
 		return nil, err
 	}
-	if resp.Status != "angelegt" {
-		return nil, fmt.Errorf("winestro: setGutschein returned status %q", resp.Status)
+	if status := r.text("status"); status != "angelegt" {
+		return nil, fmt.Errorf("winestro: setGutschein returned status %q", status)
 	}
-	return &resp.Voucher, nil
+	v := voucher(&r)
+	return &v, nil
 }

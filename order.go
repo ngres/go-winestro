@@ -1,6 +1,7 @@
 package winestro
 
 import (
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -44,15 +45,15 @@ type Address struct {
 	Country     string // ISO 3166-1 alpha-2, e.g. DE
 }
 
-type OrderItem struct {
+type NewOrderItem struct {
 	SKU      string // exact, case-sensitive product SKU, or CustomItemSKU
 	Quantity int
 	// Price overrides the product price when set (artikel_sonderpreis).
-	Price *float64
+	Price *Decimal
 	// Name is the line text of a custom item (artikel_sonderposten).
 	Name string
 	// TaxRate of a custom item in percent, e.g. 19 (artikel_steuersatz).
-	TaxRate *float64
+	TaxRate *Decimal
 	// Facet is additional JSON data of the item, e.g. for vine articles (facette).
 	Facet string
 	// Room booking fields
@@ -61,9 +62,9 @@ type OrderItem struct {
 	RoomGuests int
 }
 
-// Order is a webshop order to submit with CreateOrder (newOrder).
+// NewOrder is a webshop order to submit with CreateOrder (newOrder).
 // It lands in WINESTRO waiting for clearing by the winery.
-type Order struct {
+type NewOrder struct {
 	Billing  Address
 	Shipping *Address // only if it differs from Billing
 	Email    string
@@ -71,24 +72,24 @@ type Order struct {
 	Fax      string
 	Birthday Date
 
-	PaymentType   int    // zahlungsart, see Customer.PaymentType for the values
+	PaymentType   int    // zahlungsart, see Customer.PaymentMethodID for the values
 	AccountHolder string // ktoInh
 	IBAN          string
 	BIC           string
 	BankName      string // bank
 
-	Items            []OrderItem
-	ShippingCost     float64 // versandkosten
-	TotalDiscount    float64 // gesamtrabatt, applied after all items and surcharges
-	Fee              float64 // gebuehr, fee of the payment type
-	PaymentCost      float64 // zahlung_kosten
+	Items            []NewOrderItem
+	ShippingCost     Decimal // versandkosten
+	TotalDiscount    Decimal // gesamtrabatt, applied after all items and surcharges
+	Fee              Decimal // gebuehr, fee of the payment type
+	PaymentCost      Decimal // zahlung_kosten
 	ShippingMethodID int     // id_lieferart, see Settings.ShippingMethods
 
 	// VoucherCode and VoucherValue let newOrder redeem a voucher. Leave them
 	// empty if the voucher was already redeemed with RedeemVoucher, and add a
 	// negative custom item instead; otherwise it is reduced twice.
 	VoucherCode  string
-	VoucherValue float64
+	VoucherValue Decimal
 
 	Note            string // referenz, customer's remarks, max. 255 characters
 	ExternalID      string // ref_nummer, ID of the order in the shop
@@ -103,12 +104,12 @@ type Order struct {
 	RoomBookingStatus int  // zimmer_status, see Booking* constants
 }
 
-func (o Order) params() (params, error) {
+func (o NewOrder) params() (*params, error) {
 	if len(o.Items) == 0 {
 		return nil, errors.New("winestro: CreateOrder: no items")
 	}
 	b := o.Billing
-	p := params{}.
+	p := newParams().
 		str("anrede", b.Salutation).
 		str("titel", b.Title).
 		str("firma", b.Company).
@@ -143,10 +144,10 @@ func (o Order) params() (params, error) {
 		flag("sendDoi", o.SendDoubleOptIn).
 		flag("zimmer_auftrag", o.RoomBooking)
 	if o.SuppressMail {
-		p["keine_mail"] = "keine_mail"
+		p.set("keine_mail", "keine_mail")
 	}
 	if o.RoomBooking {
-		p["zimmer_status"] = strconv.Itoa(o.RoomBookingStatus)
+		p.set("zimmer_status", strconv.Itoa(o.RoomBookingStatus))
 	}
 	if s := o.Shipping; s != nil {
 		p.str("l_anrede", s.Salutation).
@@ -160,19 +161,18 @@ func (o Order) params() (params, error) {
 			str("l_land", s.Country)
 	}
 
-	p["positionen"] = strconv.Itoa(len(o.Items))
+	p.set("positionen", strconv.Itoa(len(o.Items)))
 	for i, item := range o.Items {
 		if item.SKU == "" {
 			return nil, fmt.Errorf("winestro: CreateOrder: item %d has no SKU", i+1)
 		}
 		n := strconv.Itoa(i + 1)
-		p["wein_id"+n] = item.SKU
-		p["wein_anzahl"+n] = strconv.Itoa(item.Quantity)
+		p.set("wein_id"+n, item.SKU).set("wein_anzahl"+n, strconv.Itoa(item.Quantity))
 		if item.Price != nil {
-			p["artikel_sonderpreis"+n] = strconv.FormatFloat(*item.Price, 'f', 2, 64)
+			p.money("artikel_sonderpreis"+n, *item.Price)
 		}
 		if item.TaxRate != nil {
-			p["artikel_steuersatz"+n] = strconv.FormatFloat(*item.TaxRate, 'f', 2, 64)
+			p.money("artikel_steuersatz"+n, *item.TaxRate)
 		}
 		p.str("artikel_sonderposten"+n, item.Name).
 			str("facette"+n, item.Facet).
@@ -184,16 +184,16 @@ func (o Order) params() (params, error) {
 }
 
 // CreateOrder submits an order (newOrder) and returns its order number.
-func (c *Client) CreateOrder(o Order) (int, error) {
+func (c *Client) CreateOrder(ctx context.Context, o NewOrder) (int64, error) {
 	p, err := o.params()
 	if err != nil {
 		return 0, err
 	}
 	var resp struct {
 		Status string `xml:"status"`
-		Number int    `xml:"nr"`
+		Number int64  `xml:"nr"`
 	}
-	if err := c.do("newOrder", p, &resp); err != nil {
+	if err := c.do(ctx, "newOrder", p, &resp); err != nil {
 		return 0, err
 	}
 	if resp.Status != "ok" {
@@ -202,100 +202,131 @@ func (c *Client) CreateOrder(o Order) (int, error) {
 	return resp.Number, nil
 }
 
-// Order processing states as returned by GetOrderStatus.
+// ProcessingStatus is the processing state of an order.
+type ProcessingStatus string
+
 const (
-	OrderStatusNew        = "neu"
-	OrderStatusProcessing = "bearbeitung"
-	OrderStatusDone       = "erledigt"
+	OrderNew        ProcessingStatus = "new"         // neu
+	OrderInProgress ProcessingStatus = "in_progress" // bearbeitung
+	OrderCompleted  ProcessingStatus = "completed"   // erledigt; in practice invoiced, not delivered
+	OrderUnknown    ProcessingStatus = "unknown"     // a state this package does not know
 )
 
-type OrderPosition struct {
-	Rank     int     `xml:"artikel_rang" json:"rank"`
-	Quantity float64 `xml:"artikel_anzahl" json:"quantity"`
-	Name     string  `xml:"artikel_name" json:"name"`
-	SKU      string  `xml:"artikel_nr" json:"sku"` // "SP" for custom items
+var processingStatuses = map[string]ProcessingStatus{
+	"": "", "neu": OrderNew, "bearbeitung": OrderInProgress, "erledigt": OrderCompleted,
 }
 
-type OrderStatus struct {
-	Status                 string          `json:"status"` // see OrderStatus* constants
-	Date                   string          `json:"date,omitempty"`
-	TrackingURL            string          `json:"tracking_url,omitempty"`
-	Paid                   bool            `json:"paid"`
-	Amount                 float64         `json:"amount"`
-	InvoiceAmount          float64         `json:"invoice_amount,omitempty"` // documented as unreliable
-	InvoiceNumber          string          `json:"invoice_number,omitempty"`
-	CustomerFirstName      string          `json:"customer_first_name,omitempty"`
-	CustomerLastName       string          `json:"customer_last_name,omitempty"`
-	CustomerCompany        string          `json:"customer_company,omitempty"`
-	Withdrawn              bool            `json:"withdrawn"`
-	WithinWithdrawalPeriod bool            `json:"within_withdrawal_period"`
-	Positions              []OrderPosition `json:"positions,omitempty"`
+// OrderItem is one line of an order. The API sends no price per line.
+type OrderItem struct {
+	Rank     int      `json:"rank"`      // artikel_rang
+	SKU      string   `json:"sku"`       // artikel_nr; empty for a custom line
+	IsCustom bool     `json:"is_custom"` // artikel_nr is "SP" (Sonderposten), such as a discount
+	Name     string   `json:"name"`      // artikel_name
+	Quantity *Decimal `json:"quantity"`  // artikel_anzahl
 }
 
-func (s *OrderStatus) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	var positions list[OrderPosition]
-	m, err := fields(d, func(d *xml.Decoder, se xml.StartElement) (bool, error) {
-		if se.Name.Local != "auftrag_positionen" {
-			return false, nil
-		}
-		return true, d.DecodeElement(&positions, &se)
-	})
+func (i *OrderItem) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	r, err := readRecord(d, nil)
 	if err != nil {
 		return err
 	}
-	*s = OrderStatus{
-		Status:                 m["auftrag_status"],
-		Date:                   m["auftrag_datum"],
-		TrackingURL:            m["auftrag_versandlink"],
-		Paid:                   m["auftrag_bezahlt"] == "bezahlt",
-		InvoiceNumber:          m["auftrag_rechnungsnummer"],
-		CustomerFirstName:      m["auftrag_kunde_name"],
-		CustomerLastName:       m["auftrag_kunde_nachname"],
-		CustomerCompany:        m["auftrag_kunde_firma"],
-		Withdrawn:              parseFlag(m["auftrag_widerruf_status"]),
-		WithinWithdrawalPeriod: parseFlag(m["auftrag_widerruf_in_frist"]),
-		Positions:              positions,
+	*i = OrderItem{Rank: r.number("artikel_rang"), SKU: r.sku("artikel_nr"), Name: r.text("artikel_name"), Quantity: r.decimal("artikel_anzahl")}
+	if i.SKU == "SP" {
+		i.SKU, i.IsCustom = "", true
 	}
-	if s.Amount, err = parseNumber(m["auftrag_betrag"]); err != nil {
-		return fmt.Errorf("auftrag_betrag: %w", err)
-	}
-	// Documented as not reliable, so a bad value is ignored.
-	s.InvoiceAmount, _ = parseNumber(m["auftrag_rechnung_betrag"])
 	return nil
 }
 
-// GetOrderStatus returns the status of an order (getAuftragStatus), or ErrNotFound.
+// Order is an existing order. Empty texts and nil mean that WINESTRO sent nothing.
+type Order struct {
+	OrderNumber              int64            `json:"order_number"`                // the number that was asked for
+	ProcessingStatus         ProcessingStatus `json:"processing_status"`           // auftrag_status
+	OrderDate                *Date            `json:"order_date"`                  // auftrag_datum
+	TrackingURL              string           `json:"tracking_url"`                // auftrag_versandlink
+	IsPaid                   *bool            `json:"is_paid"`                     // auftrag_bezahlt
+	OrderAmount              *Decimal         `json:"order_amount"`                // auftrag_betrag, EUR
+	InvoiceNumber            string           `json:"invoice_number"`              // auftrag_rechnungsnummer
+	FirstName                string           `json:"first_name"`                  // auftrag_kunde_name
+	LastName                 string           `json:"last_name"`                   // auftrag_kunde_nachname
+	Company                  string           `json:"company"`                     // auftrag_kunde_firma
+	IsWithdrawn              *bool            `json:"is_withdrawn"`                // auftrag_widerruf_status
+	IsWithinWithdrawalPeriod *bool            `json:"is_within_withdrawal_period"` // auftrag_widerruf_in_frist
+	Items                    []OrderItem      `json:"items"`                       // auftrag_positionen
+
+	// Warnings are the XML tags whose content could not be read.
+	Warnings []string `json:"-"`
+}
+
+func (o *Order) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	items := list[OrderItem]{}
+	r, err := readRecord(d, map[string]any{"auftrag_positionen": &items})
+	if err != nil {
+		return err
+	}
+	*o = Order{
+		OrderDate:                r.date("auftrag_datum"),
+		TrackingURL:              r.text("auftrag_versandlink"),
+		OrderAmount:              r.decimal("auftrag_betrag"),
+		InvoiceNumber:            r.text("auftrag_rechnungsnummer"),
+		FirstName:                r.text("auftrag_kunde_name"),
+		LastName:                 r.text("auftrag_kunde_nachname"),
+		Company:                  r.text("auftrag_kunde_firma"),
+		IsWithdrawn:              r.flag("auftrag_widerruf_status"),
+		IsWithinWithdrawalPeriod: r.flag("auftrag_widerruf_in_frist"),
+		Items:                    items,
+	}
+	if o.InvoiceNumber == "0" {
+		o.InvoiceNumber = ""
+	}
+	var ok bool
+	if o.ProcessingStatus, ok = processingStatuses[r.text("auftrag_status")]; !ok {
+		o.ProcessingStatus = OrderUnknown
+		r.warn("auftrag_status")
+	}
+	switch paid := r.text("auftrag_bezahlt"); paid {
+	case "bezahlt", "unbezahlt":
+		b := paid == "bezahlt"
+		o.IsPaid = &b
+	case "":
+	default:
+		r.warn("auftrag_bezahlt")
+	}
+	for _, i := range items {
+		if i.Quantity == nil {
+			r.warn("artikel_anzahl")
+		}
+	}
+	o.Warnings = r.warnings
+	return nil
+}
+
+// GetOrder returns an order (getAuftragStatus), or ErrNotFound.
 // The e-mail address of the customer is optional, but required by EU directive
 // 2023/2673 to match an order for a withdrawal.
-func (c *Client) GetOrderStatus(orderNumber int, email string) (*OrderStatus, error) {
-	p := params{"auftragnummer": strconv.Itoa(orderNumber)}.str("email", strings.TrimSpace(email))
-	var l list[OrderStatus]
-	if err := c.do("getAuftragStatus", p, &l); err != nil {
+func (c *Client) GetOrder(ctx context.Context, orderNumber int64, email string) (*Order, error) {
+	p := newParams().set("auftragnummer", strconv.FormatInt(orderNumber, 10)).str("email", strings.TrimSpace(email))
+	var l list[Order]
+	if err := c.do(ctx, "getAuftragStatus", p, &l); err != nil {
 		return nil, err
 	}
 	if len(l) == 0 {
 		return nil, ErrNotFound
 	}
+	l[0].OrderNumber = orderNumber
 	return &l[0], nil
 }
 
-// OrderProcessingStatus is the processing state set by UpdateOrderStatus.
-type OrderProcessingStatus int
-
-const (
-	OrderUnprocessed OrderProcessingStatus = 0
-	OrderInProgress  OrderProcessingStatus = 1
-	OrderCompleted   OrderProcessingStatus = 2
-)
-
 // UpdateOrderStatus sets the processing state of an order (setAuftragStatus), or returns ErrNotFound.
-func (c *Client) UpdateOrderStatus(orderNumber int, status OrderProcessingStatus) error {
-	p := params{
-		"auftragnummer":      strconv.Itoa(orderNumber),
-		"auftrag_status_art": "0",
-		"auftrag_status":     strconv.Itoa(int(status)),
+func (c *Client) UpdateOrderStatus(ctx context.Context, orderNumber int64, status ProcessingStatus) error {
+	code, ok := map[ProcessingStatus]string{OrderNew: "0", OrderInProgress: "1", OrderCompleted: "2"}[status]
+	if !ok {
+		return fmt.Errorf("winestro: UpdateOrderStatus: invalid status %q", status)
 	}
-	return c.doStatus("setAuftragStatus", p, "ok")
+	p := newParams().
+		set("auftragnummer", strconv.FormatInt(orderNumber, 10)).
+		set("auftrag_status_art", "0").
+		set("auftrag_status", code)
+	return c.doStatus(ctx, "setAuftragStatus", p, "ok")
 }
 
 type OrderWithdrawal struct {
@@ -309,17 +340,15 @@ type OrderWithdrawal struct {
 // EU directive 2023/2673, or returns ErrNotFound. If SendMail is set but no e-mail address
 // is known for the end customer, the state is still changed and an *APIError with
 // status 409 is returned.
-func (c *Client) UpdateOrderWithdrawal(orderNumber int, w OrderWithdrawal) error {
-	p := params{
-		"auftragnummer":      strconv.Itoa(orderNumber),
-		"auftrag_status_art": "1",
-		"auftrag_status":     "0",
-	}.
+func (c *Client) UpdateOrderWithdrawal(ctx context.Context, orderNumber int64, w OrderWithdrawal) error {
+	p := newParams().
+		set("auftragnummer", strconv.FormatInt(orderNumber, 10)).
+		set("auftrag_status_art", "1").
+		set("auftrag_status", "0").
 		str("widerruf_info", w.Info).
 		str("widerruf_ip", w.IP)
 	if w.Withdrawn {
-		p["auftrag_status"] = "1"
-		p.flag("send_widerruf_mail", w.SendMail)
+		p.set("auftrag_status", "1").flag("send_widerruf_mail", w.SendMail)
 	}
-	return c.doStatus("setAuftragStatus", p, "ok")
+	return c.doStatus(ctx, "setAuftragStatus", p, "ok")
 }

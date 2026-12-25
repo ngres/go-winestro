@@ -1,4 +1,4 @@
-module github.com/nico0302/go-winestro
+module github.com/nico0302/go-winestro/v2
 
 go 1.23.0
 

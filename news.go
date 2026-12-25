@@ -1,6 +1,7 @@
 package winestro
 
 import (
+	"context"
 	"strconv"
 )
 
@@ -13,18 +14,18 @@ type News struct {
 
 // ListNews returns previews of the latest news (getNewsPrev).
 // count is capped at 20 by the API; 0 means the default of 5.
-func (c *Client) ListNews(count int) ([]News, error) {
-	return fetchList[News](c, "getNewsPrev", params{}.int("news_count", count))
+func (c *Client) ListNews(ctx context.Context, count int) ([]News, error) {
+	return fetchList[News](ctx, c, "getNewsPrev", newParams().int("news_count", count))
 }
 
 // GetNews returns a single news entry or info page (getNews), or ErrNotFound.
-func (c *Client) GetNews(id int) (*News, error) {
+func (c *Client) GetNews(ctx context.Context, id int) (*News, error) {
 	// The response is either the entry itself or a list holding it.
 	var resp struct {
 		News
 		Items []News `xml:"item"`
 	}
-	if err := c.do("getNews", params{"news_id": strconv.Itoa(id)}, &resp); err != nil {
+	if err := c.do(ctx, "getNews", newParams().set("news_id", strconv.Itoa(id)), &resp); err != nil {
 		return nil, err
 	}
 	if len(resp.Items) > 0 {

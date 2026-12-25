@@ -1,8 +1,10 @@
 package winestro
 
 import (
+	"context"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -39,9 +41,9 @@ func (l *list[T]) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 
 // fetchList calls an action whose response is a list container.
 // A 204 response yields an empty list.
-func fetchList[T any](c *Client, action string, params map[string]string) ([]T, error) {
+func fetchList[T any](ctx context.Context, c *Client, action string, p *params) ([]T, error) {
 	var l list[T]
-	err := c.do(action, params, &l)
+	err := c.do(ctx, action, p, &l)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
@@ -81,31 +83,6 @@ func fields(d *xml.Decoder, nested func(*xml.Decoder, xml.StartElement) (bool, e
 	}
 }
 
-// parseNumber parses decimals leniently: empty is 0 and a comma is accepted
-// as decimal separator.
-func parseNumber(s string) (float64, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, nil
-	}
-	return strconv.ParseFloat(strings.Replace(s, ",", ".", 1), 64)
-}
-
-func parseInt(s string) (int, error) {
-	f, err := parseNumber(s)
-	return int(f), err
-}
-
-func parseFlag(s string) bool {
-	s = strings.TrimSpace(s)
-	f, err := parseNumber(s)
-	if err == nil {
-		return f != 0
-	}
-	b, _ := strconv.ParseBool(s)
-	return b
-}
-
 func splitCSV(s string) []string {
 	var out []string
 	for _, p := range strings.Split(s, ",") {
@@ -128,50 +105,79 @@ func splitIntCSV(s string) ([]int, error) {
 	return out, nil
 }
 
-// params builds request parameters, leaving out zero values.
-type params map[string]string
+// params builds request parameters, leaving out empty values. It keeps the
+// first error, which stops the request.
+type params struct {
+	m   map[string]string
+	err error
+}
 
-func (p params) str(key, v string) params {
+func newParams() *params { return &params{m: map[string]string{}} }
+
+// set also sends an empty value.
+func (p *params) set(key, v string) *params {
+	p.m[key] = v
+	return p
+}
+
+func (p *params) str(key, v string) *params {
 	if v != "" {
-		p[key] = v
+		p.m[key] = v
 	}
 	return p
 }
 
-func (p params) int(key string, v int) params {
+func (p *params) int(key string, v int) *params {
 	if v != 0 {
-		p[key] = strconv.Itoa(v)
+		p.m[key] = strconv.Itoa(v)
 	}
 	return p
 }
 
-// money formats with two decimals and a dot, as the API demands.
-func (p params) money(key string, v float64) params {
-	if v != 0 {
-		p[key] = strconv.FormatFloat(v, 'f', 2, 64)
+// money sends two decimals and a dot, as the API demands.
+func (p *params) money(key string, v Decimal) *params {
+	if v == "" {
+		return p
 	}
+	s, err := v.cents()
+	if err != nil {
+		return p.fail(key, err)
+	}
+	p.m[key] = s
 	return p
 }
 
-func (p params) float(key string, v float64) params {
-	if v != 0 {
-		p[key] = strconv.FormatFloat(v, 'f', -1, 64)
+func (p *params) decimal(key string, v Decimal) *params {
+	if v == "" {
+		return p
+	}
+	d, err := ParseDecimal(string(v))
+	if err != nil {
+		return p.fail(key, err)
+	}
+	p.m[key] = string(d)
+	return p
+}
+
+func (p *params) fail(key string, err error) *params {
+	if p.err == nil {
+		p.err = fmt.Errorf("%s: %w", key, err)
 	}
 	return p
 }
 
 // flag sends "1" for true and nothing for false.
-func (p params) flag(key string, v bool) params {
+func (p *params) flag(key string, v bool) *params {
 	if v {
-		p[key] = "1"
+		p.m[key] = "1"
 	}
 	return p
 }
 
 // boolString sends "true" for true and nothing for false.
-func (p params) boolString(key string, v bool) params {
+func (p *params) boolString(key string, v bool) *params {
 	if v {
-		p[key] = "true"
+		p.m[key] = "true"
 	}
 	return p
 }
