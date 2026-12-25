@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nico0302/go-winestro/v2"
+	"github.com/nico0302/go-winestro"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

@@ -6,7 +6,7 @@ Simple Go wrapper around the [WINESTRO XML API](https://nephele-s5.de/xml/docs/x
 To get the package, execute:
 
 ```bash
-go get github.com/nico0302/go-winestro/v2
+go get github.com/nico0302/go-winestro
 ```
 
 ## Usage
