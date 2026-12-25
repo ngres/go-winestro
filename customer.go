@@ -2,6 +2,7 @@ package winestro
 
 import (
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -61,11 +62,50 @@ type CustomersResp struct {
 	Customers []Customer `xml:"item"`
 }
 
-func (c *Client) FetchCustomersForGroup(groupID int) ([]Customer, error) {
-	params := map[string]string{
-		"id_grp": fmt.Sprintf("%d", groupID),
-	}
+type ListCustomersOptions struct {
+	GroupID int    // Customer group (id_grp), see ListCustomerGroups
+	Query   string // Search term for the most important customer fields
+}
+
+// ListCustomers returns the customers of a customer group (getKundenGruppe).
+func (c *Client) ListCustomers(opt ListCustomersOptions) ([]Customer, error) {
+	p := params{}.
+		int("id_grp", opt.GroupID).
+		str("suchstring", opt.Query)
 	var customers CustomersResp
-	err := c.do("getKundenGruppe", params, &customers)
+	err := c.do("getKundenGruppe", p, &customers)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
 	return customers.Customers, err
+}
+
+type CustomerGroup struct {
+	ID          int    `xml:"grp_nr" json:"id"`
+	Name        string `xml:"grp_name" json:"name"`
+	Description string `xml:"grp_beschreibung" json:"description,omitempty"`
+}
+
+// ListCustomerGroups returns all customer groups (getAdrGrp).
+func (c *Client) ListCustomerGroups() ([]CustomerGroup, error) {
+	return fetchList[CustomerGroup](c, "getAdrGrp", nil)
+}
+
+type DoubleOptInRequest struct {
+	Email      string // required
+	Salutation string // defaults to "Guten Tag,"
+	FirstName  string
+	LastName   string
+}
+
+// SendDoubleOptIn sends a double opt-in mail and starts the DOI process (sendDoi).
+func (c *Client) SendDoubleOptIn(r DoubleOptInRequest) error {
+	if r.Email == "" {
+		return errors.New("winestro: SendDoubleOptIn: email is required")
+	}
+	p := params{"email": r.Email}.
+		str("anrede", r.Salutation).
+		str("vorname", r.FirstName).
+		str("nachname", r.LastName)
+	return c.doStatus("sendDoi", p, "ok")
 }

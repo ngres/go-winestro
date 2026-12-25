@@ -1,12 +1,12 @@
 name: default
 variables:
   - name: endpoint
-    value: https://weinstore.net/xml/v23.0/wbo-API.php
-  - secret: true
-    name: UID
-  - secret: true
-    name: apiUSER
-  - secret: true
-    name: apiCODE
-  - secret: true
-    name: apiShopID
+    value: https://weinstore.net/xml/v25.0/wbo-API.php
+  - name: UID
+    value: "{{process.env.WBO_UID}}"
+  - name: apiUSER
+    value: "{{process.env.WBO_API_USER}}"
+  - name: apiCODE
+    value: "{{process.env.WBO_API_CODE}}"
+  - name: apiShopID
+    value: "{{process.env.WBO_SHOP_ID}}"

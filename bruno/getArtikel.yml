@@ -5,7 +5,7 @@ info:
 
 http:
   method: GET
-  url: "{{endpoint}}?apiACTION=getArtikel&id_grp=&suchstring=&artikelnr=&bestand=false&firmenverbund=false&UID={{UID}}&apiUSER={{apiUSER}}&apiCODE={{apiCODE}}&apiShopID={{apiShopID}}"
+  url: "{{endpoint}}?apiACTION=getArtikel&id_grp=&artikelnr=6+2025&bestand=false&firmenverbund=false&UID={{UID}}&apiUSER={{apiUSER}}&apiCODE={{apiCODE}}&apiShopID={{apiShopID}}"
   params:
     - name: apiACTION
       value: getArtikel
@@ -14,10 +14,11 @@ http:
       value: ""
       type: query
     - name: suchstring
-      value: ""
+      value: Weißherbst Blauer Portugieser
       type: query
+      disabled: true
     - name: artikelnr
-      value: ""
+      value: 6+2025
       type: query
     - name: bestand
       value: "false"

@@ -29,9 +29,12 @@ func TestParseBundle(t *testing.T) {
 	decodeXMLFile(t, "bundle_product.xml", &resp)
 	p := resp.Products[0]
 
-	assert.Equal(t, "PR-FJ+2025", p.SKU)
-	assert.Equal(t, "Probepaket Terroir & Classic", p.Name)
+	assert.Equal(t, "PR-FT+2025", p.SKU)
+	assert.Equal(t, "Festtagspaket", p.Name)
 	assert.NotEmpty(t, p.BundleItems)
 
-	assert.Equal(t, "5+2023", p.BundleItems[0].SKU)
+	assert.Equal(t, "11+2024", p.BundleItems[0].SKU)
+	assert.Equal(t, 829, p.BundleItems[0].ProductID)
+	assert.Equal(t, "2024er Weißer Burgunder", p.BundleItems[0].Name)
+	assert.Equal(t, float32(1), p.BundleItems[0].Quantity)
 }
