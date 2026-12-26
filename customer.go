@@ -34,7 +34,7 @@ var (
 // Customer is an address in WINESTRO. Empty texts and nil mean that WINESTRO sent nothing.
 type Customer struct {
 	ID               int64             `json:"winestro_id"`               // adr_id
-	CustomerNumber   int64             `json:"customer_number"`           // adr_nr
+	CustomerNumber   string            `json:"customer_number"`           // adr_nr; can contain letters, such as 123/x; empty for none
 	Salutation       string            `json:"salutation"`                // adr_anrede
 	SalutationFormat *SalutationFormat `json:"salutation_format"`         // adr_anredenart
 	FirstName        string            `json:"first_name"`                // adr_vorname
@@ -60,8 +60,7 @@ type Customer struct {
 	PaymentMethodID  *int              `json:"default_payment_method_id"` // adr_id_zahlungsart
 	NewsletterFlag   *bool             `json:"winestro_newsletter_flag"`  // adr_newsletter_aktiv; not a consent
 
-	// Warnings are the XML tags whose content could not be read. A customer
-	// number that is not a whole number is 0 and has a warning.
+	// Warnings are the XML tags whose content could not be read.
 	Warnings []string `json:"-"`
 }
 
@@ -72,7 +71,7 @@ func (c *Customer) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	}
 	*c = Customer{
 		ID:              int64(r.number("adr_id")),
-		CustomerNumber:  int64(r.number("adr_nr")),
+		CustomerNumber:  r.text("adr_nr"),
 		Salutation:      r.text("adr_anrede"),
 		FirstName:       r.text("adr_vorname"),
 		LastName:        r.text("adr_nachname"),
@@ -95,6 +94,9 @@ func (c *Customer) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 		PriceCategoryID: r.integer("adr_id_preiskategorie"),
 		PaymentMethodID: r.integer("adr_id_zahlungsart"),
 		NewsletterFlag:  r.flag("adr_newsletter_aktiv"),
+	}
+	if c.CustomerNumber == "0" {
+		c.CustomerNumber = ""
 	}
 	c.SalutationFormat = codeWord(r, "adr_anredenart", salutationFormats)
 	c.TaxType = codeWord(r, "adr_kunden_mwst", taxTypes)
@@ -135,6 +137,8 @@ func (c Customer) FullSalutation() string {
 	return salutation
 }
 
+// ListCustomersOptions needs a GroupID: without one, the API returned no
+// customers at all in a test with real data, also with a Query.
 type ListCustomersOptions struct {
 	GroupID int    // Customer group (id_grp), see ListCustomerGroups
 	Query   string // Search term for the most important customer fields

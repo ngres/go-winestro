@@ -63,7 +63,7 @@ The deprecated `getArtikelDetail` is not wrapped; use `GetProduct`.
 ## Changes from v0
 
 - Every method takes a `context.Context` first.
-- New types: `Decimal` instead of floats and number texts, pointers for optional values, `ProcessingStatus`, `SalutationFormat` and `TaxType` instead of codes, `int64` for order and customer numbers.
+- New types: `Decimal` instead of floats and number texts, pointers for optional values, `ProcessingStatus`, `SalutationFormat` and `TaxType` instead of codes, `int64` for order numbers. Customer numbers stay texts, because they can contain letters.
 - `UnsaturatedFat` was wrong and is now `SaturatedFatGramsPer100ml`, also in `NewProduct`.
 - A plain `+` in a SKU stays a `+`; it became a space before.
 - `ModifiedAt` is read as German local time.

@@ -316,16 +316,16 @@ func TestListCustomers(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "4", form.Get("id_grp"))
 	require.Len(t, cs, 2)
-	assert.Equal(t, int64(90417), cs[0].CustomerNumber)
+	assert.Equal(t, "90417", cs[0].CustomerNumber)
 	assert.Equal(t, "01234", cs[0].PostalCode)
 	assert.Equal(t, ptr(winestro.TaxPrivate), cs[0].TaxType)
 	assert.Equal(t, ptr(false), cs[0].NewsletterFlag)
 	assert.Nil(t, cs[0].PriceCategoryID)
 	assert.Equal(t, "Liebe Frau Muster", cs[0].FullSalutation())
 	assert.Empty(t, cs[0].Warnings)
-	assert.Equal(t, int64(0), cs[1].CustomerNumber)
+	assert.Equal(t, "K-1", cs[1].CustomerNumber)
 	assert.Nil(t, cs[1].TaxType)
-	assert.Equal(t, []string{"adr_nr", "adr_kunden_mwst"}, cs[1].Warnings)
+	assert.Equal(t, []string{"adr_kunden_mwst"}, cs[1].Warnings)
 }
 
 func TestUpdateOrder(t *testing.T) {
